@@ -43,9 +43,10 @@ static const Float64 kSampleRate = 48000.0;
 static const UInt32 kChannels = 2;                       // exposed to Core Audio
 static const UInt32 kZeroTimeStampPeriod = 4096;
 static UInt32 gRingFrames = 4096, gSourceChannels = 4, gFrameBytes = 16;
-static const UInt32 kSafetyOffset = 256;
+static const UInt32 kSafetyOffset = 512;
 static const UInt32 kLatency = 48;                       // ~1 ms DSP period
-static const Float32 kVolumeMinDB = 0.0f, kVolumeMaxDB = 36.0f, kVolumeDefaultDB = 12.0f;
+static const Float32 kVolumeMinDB = -12.0f, kVolumeMaxDB = 18.0f, kVolumeDefaultDB = 10.0f;
+static std::atomic<uint64_t> gDropCount { 0 };
 
 static os_log_t gLog;
 #define LOG(...) os_log(gLog, __VA_ARGS__)
@@ -729,7 +730,8 @@ static OSStatus StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDevi
     if (gIORunning > 0 && --gIORunning == 0 && gConn != IO_OBJECT_NULL) {
         IOConnectCallScalarMethod(gConn, kTGLDmicMethodStop, nullptr, 0, nullptr, nullptr);
         closeKernel();
-        LOG("TGLDmic: IO stopped");
+        uint64_t drops = gDropCount.exchange(0);
+        LOG("TGLDmic: IO stopped (drops=%llu)", drops);
     }
     pthread_mutex_unlock(&gStateMutex);
     return kAudioHardwareNoError;
@@ -786,6 +788,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID
     if (!(st>=0 && st < 9007199254740992.0)) { pthread_mutex_unlock(&gStateMutex); return kAudioHardwareNoError; }
     UInt64 t = (UInt64)st;
     if (!EnhancedAudio::readableWindow(t,frames,gTotalFrames,gRingFrames,kSafetyOffset) || gRingSize < (uint64_t)gRingFrames * gFrameBytes) {
+        gDropCount.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&gStateMutex);
         return kAudioHardwareNoError;
     }
