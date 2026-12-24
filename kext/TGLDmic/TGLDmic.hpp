@@ -114,6 +114,8 @@ private:
     bool regSnapTaken {false};
     void snapshotRegs();
     bool prepareLoaderStream(uint32_t globalIndex, uint32_t tag, size_t fwBytes);
+    bool ensureLoaderBuffers(size_t fwBytes);
+    void releaseLoaderBuffers();
     bool releaseLoaderStream(uint32_t globalIndex);
     void gating(bool enable);
     uint32_t targetCoreMask() const;

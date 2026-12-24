@@ -254,6 +254,24 @@ void TGLDmic::corePowerDown() {
     setNoSnoop(false);                  // DSP off: give the HDA driver its DEVC back
 }
 
+bool TGLDmic::ensureLoaderBuffers(size_t fwBytes) {
+    if (fwBytes == 0) return false;
+    size_t need = round_page(fwBytes);
+    if (clBuf.mem && clBuf.size >= need && bdlBuf.mem && bdlBuf.size >= 4096)
+        return true;
+    if (loaderQuarantined) return false;
+    releaseLoaderBuffers();
+    if (clBuf.alloc(pci, need) && bdlBuf.alloc(pci, 4096))
+        return true;
+    releaseLoaderBuffers();
+    return false;
+}
+
+void TGLDmic::releaseLoaderBuffers() {
+    clBuf.release();
+    bdlBuf.release();
+}
+
 bool TGLDmic::bootDsp() {
     const bool adl = platformFamily == kPlatformAlderLake;
     // Only an explicitly authorized, exact PCI candidate may attempt the ADL ROM test.
@@ -331,7 +349,9 @@ bool TGLDmic::bootDsp() {
         fail("spare output stream in use by the HDA driver", idx); return false;
     }
 
-    if (!clBuf.alloc(pci, fwBytes) || !bdlBuf.alloc(pci, 4096)) { clBuf.release(); bdlBuf.release(); fail("DMA alloc (<4GB contiguous)", 0); return false; }
+    if (!ensureLoaderBuffers(fwBytes)) { fail("DMA alloc (<4GB contiguous)", 0); return false; }
+    bzero(clBuf.virt, clBuf.size);
+    bzero(bdlBuf.virt, bdlBuf.size);
     memcpy(clBuf.virt, fwData + skip, fwBytes);
     {
         IOMapper *m = IOMapper::copyMapperForDevice(pci);
@@ -343,13 +363,13 @@ bool TGLDmic::bootDsp() {
     }
 
     if (adl && (!memoryDecoded() || !inD0() || !Enhanced::idleStream(r32(sdOffset(idx)), r32(ppOffset + HDA::PP_PPCTL), everRunning, idx))) {
-        clBuf.release(); bdlBuf.release(); fail("loader no longer idle", idx); return false;
+        fail("loader no longer idle", idx); return false;
     }
     // DMA needs PCI bus mastering; AppleHDA may only enable it while it plays.
     uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
     bool forcedBme = false;
     if (adl && (!(cmd & kIOPCICommandBusMaster) || (r8(VS_D0I3C) & D0I3C_I3))) {
-        clBuf.release(); bdlBuf.release(); fail("controller power changed", cmd); return false;
+        fail("controller power changed", cmd); return false;
     }
     if (!(cmd & kIOPCICommandBusMaster)) {
         pci->setBusMasterEnable(true); forcedBme = true;
@@ -445,7 +465,9 @@ bool TGLDmic::bootDsp() {
         fail("loader reset failed; reboot required, DMA retained", idx);
         return false;
     }
-    clBuf.release(); bdlBuf.release();
+    // Retain loader DMA buffers permanently across idle/sleep/wake cycles so
+    // <4GB physical memory fragmentation after long uptime can never kill bootDsp().
+    if (!keepRunning && !adlService) releaseLoaderBuffers();
     if (ok) {
         snprintf(bootResult, sizeof(bootResult), "OK FW_READY");
         bootState = 1;

@@ -30,5 +30,18 @@ int main() {
     assert(GetPropertyDataImpl(gDriverRef,ids[2],0,&a,sizeof(bad),&bad,sizeof(name),&used,&name)!=0);
     a.mSelector=kAudioObjectPropertyModelName;
     assert(GetPropertyDataImpl(gDriverRef,kObjectID_Device,0,&a,0,nullptr,sizeof(name),&used,&name)==0 && name!=nullptr);
+
+    // Ambient Noise Reduction ('nzca') control contract
+    AudioObjectPropertyAddress nr={0x6e7a6361u,kAudioObjectPropertyScopeInput,0};
+    Boolean nrSet=false;
+    assert(HasPropertyImpl(gDriverRef,kObjectID_Device,0,&nr));
+    assert(IsPropertySettableImpl(gDriverRef,kObjectID_Device,0,&nr,&nrSet)==0 && nrSet);
+    UInt32 nrVal=1;
+    assert(GetPropertyDataImpl(gDriverRef,kObjectID_Device,0,&nr,0,nullptr,sizeof(nrVal),&used,&nrVal)==0 && nrVal==0);
+    nrVal=1;
+    assert(SetPropertyData(gDriverRef,kObjectID_Device,0,&nr,0,nullptr,sizeof(nrVal),&nrVal)==0);
+    assert(GetPropertyDataImpl(gDriverRef,kObjectID_Device,0,&nr,0,nullptr,sizeof(nrVal),&used,&nrVal)==0 && nrVal==1);
+    nrVal=0;
+    assert(SetPropertyData(gDriverRef,kObjectID_Device,0,&nr,0,nullptr,sizeof(nrVal),&nrVal)==0);
     return 0;
 }

@@ -284,6 +284,13 @@ bool TGLDmic::start(IOService *provider) {
         } else LOG("cannot map BAR4");
     }
 
+    if (adlService) {
+        if (ensureLoaderBuffers(kSofAdlRiSize - 768u) && ensureCaptureBuffers()) {
+            LOG("Alder Lake: pre-allocated <4GB DMA buffers (%zuB loader + 64KB ring)", (size_t)(kSofAdlRiSize - 768u));
+        } else {
+            LOG("Alder Lake: early DMA pre-alloc failed; will retry when ready/on-demand");
+        }
+    }
     LOG("at start: PCI CMD 0x%04x, D0=%d", pci->configRead16(kIOPCIConfigCommand), inD0());
     if (!tryInit()) LOG("controller not decoded yet (AppleHDA not started?) - retrying from timer");
 
@@ -444,6 +451,7 @@ IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
         if (self->captureQuarantined) return kIOReturnNotReady;
         self->startCount = 0;
         self->releaseCaptureBuffers();
+        self->releaseLoaderBuffers();
         return kIOReturnSuccess;
     }
     if (self->streaming || self->setupDone) self->pipelineStop();

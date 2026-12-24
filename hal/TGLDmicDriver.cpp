@@ -21,7 +21,7 @@
 #include "EnhancedAudio.hpp"
 
 #define kPlugIn_BundleID   "com.labrouss.TGLDmic.driver"
-#define kDevice_Name       "Internal Microphone (TGLDmic)"
+#define kDevice_Name       "Internal Microphone"
 #define kDevice_Manufacturer "TGLDmic"
 #define kDevice_UID        "TGLDmic_InternalMic_UID"
 #define kDevice_ModelUID   "TGLDmic_InternalMic_ModelUID"
@@ -38,6 +38,7 @@ enum {
 // CoreAudio synthesizes the device input data source from the selector control.
 // imic is the genuine internal microphone route, not a transport or model spoof.
 static constexpr UInt32 kInternalMicSource = 0x696d6963u;
+static constexpr UInt32 kAudioDevicePropertyNoiseReduction = 0x6e7a6361u; // 'nzca' (macOS Ambient Noise Reduction)
 static const AudioObjectPropertyElement kElementMain = 0;   // kAudioObjectPropertyElementMain (macOS 12 SDK name)
 static const Float64 kSampleRate = 48000.0;
 static const UInt32 kChannels = 2;                       // exposed to Core Audio
@@ -45,7 +46,7 @@ static const UInt32 kZeroTimeStampPeriod = 4096;
 static UInt32 gRingFrames = 4096, gSourceChannels = 4, gFrameBytes = 16;
 static const UInt32 kSafetyOffset = 512;
 static const UInt32 kLatency = 48;                       // ~1 ms DSP period
-static const Float32 kVolumeMinDB = -12.0f, kVolumeMaxDB = 18.0f, kVolumeDefaultDB = 10.0f;
+static const Float32 kVolumeMinDB = -12.0f, kVolumeMaxDB = 18.0f, kVolumeDefaultDB = 12.0f;
 static std::atomic<uint64_t> gDropCount { 0 };
 
 static os_log_t gLog;
@@ -59,9 +60,12 @@ static AudioServerPlugInHostRef gHost = nullptr;
 static UInt32 gRefCount = 0;
 static UInt64 gIORunning = 0;
 static std::atomic<Float32> gVolumeDB { kVolumeDefaultDB };
-static std::atomic<Float32> gGain { 3.9810717f };
-static std::atomic<bool> gMuted { false };            // 10^(24/20)
+static std::atomic<Float32> gGain { 3.9810717f };    // 10^(12/20) matches kVolumeDefaultDB
+static std::atomic<bool> gMuted { false };
+static std::atomic<bool> gNoiseReduction { false };    // Natural crystal-clear by default; opt-in via NoiseReductionEnabled
 static int gChannelMode = 0;                             // 0: ch0/1, 1: ch2/3, 2: 4ch blend
+static bool gDspEnabled = true;                          // HPF + clarity + soft limiter
+static EnhancedAudio::VoiceProcessor gVoiceDsp;
 
 // kernel connection
 static io_connect_t gConn = IO_OBJECT_NULL;
@@ -183,6 +187,7 @@ static bool updatePosition() {
     if (out[2] != gGeneration || gLastHost == 0) {
         gGeneration = out[2]; gTotalFrames = pos; gLastPosFrames = pos; gLastHost = host;
         gTimeStampSeed++;
+        gVoiceDsp.reset();
         fitReset();
         fitAdd(host, (Float64)gTotalFrames + 24.0);
         return true;
@@ -191,7 +196,16 @@ static bool updatePosition() {
     UInt64 delta = (pos + gRingFrames - gLastPosFrames) % gRingFrames;
     Float64 expected = (Float64)(host - gLastHost) / gTicksPerFrame;
     if (expected > gRingFrames * 0.75) {
-        if (gSourceChannels == 2) { gLastHost=0; fitReset(); return false; }
+        if (gSourceChannels == 2) {
+            // Resync cleanly after a sleep/scheduling stall (>128 ms on 2ch 64 KB ring)
+            // instead of returning false and dropping/muting audio frames.
+            gTotalFrames = pos; gLastPosFrames = pos; gLastHost = host;
+            gTimeStampSeed++;
+            gVoiceDsp.reset();
+            fitReset();
+            fitAdd(host, (Float64)gTotalFrames + 24.0);
+            return true;
+        }
         Float64 wraps = floor((expected - (Float64)delta) / gRingFrames + 0.5);
         if (wraps > 0) delta += (UInt64)wraps * gRingFrames;
     }
@@ -332,6 +346,8 @@ static Boolean HasPropertyImpl(AudioServerPlugInDriverRef inDriver, AudioObjectI
         case kAudioDevicePropertyLatency: case kAudioDevicePropertySafetyOffset:
         case kAudioDevicePropertyPreferredChannelsForStereo: case kAudioDevicePropertyPreferredChannelLayout:
             return true;
+        case kAudioDevicePropertyNoiseReduction:
+            return a->mScope == kAudioObjectPropertyScopeInput || a->mScope == kAudioObjectPropertyScopeGlobal;
         }
         return false;
     case kObjectID_Stream_Input:
@@ -388,6 +404,7 @@ static OSStatus IsPropertySettableImpl(AudioServerPlugInDriverRef inDriver, Audi
         (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat))
         *out = true;   // accepted only if it equals the single supported format
     if (obj == kObjectID_Device && a->mSelector == kAudioDevicePropertyNominalSampleRate) *out = true;
+    if (obj == kObjectID_Device && a->mSelector == kAudioDevicePropertyNoiseReduction) *out = true;
     return kAudioHardwareNoError;
 }
 
@@ -518,6 +535,7 @@ static OSStatus GetPropertyDataImpl(AudioServerPlugInDriverRef inDriver, AudioOb
         case kAudioDevicePropertyIsHidden: NEED(sizeof(UInt32)); *u32 = 0; return 0;
         case kAudioDevicePropertyZeroTimeStampPeriod: NEED(sizeof(UInt32)); *u32 = kZeroTimeStampPeriod; return 0;
         case kAudioDevicePropertyPreferredChannelsForStereo: NEED(2 * sizeof(UInt32)); u32[0] = 1; u32[1] = 2; return 0;
+        case kAudioDevicePropertyNoiseReduction: NEED(sizeof(UInt32)); *u32 = gNoiseReduction.load() ? 1u : 0u; return 0;
         case kAudioDevicePropertyPreferredChannelLayout: {
             UInt32 sz = offsetof(AudioChannelLayout, mChannelDescriptions) + kChannels * sizeof(AudioChannelDescription);
             NEED(sz);
@@ -685,6 +703,22 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObject
         if (inDataSize != sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
         return *static_cast<const Float64 *>(inData) == kSampleRate ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
     }
+    if (obj == kObjectID_Device && a->mSelector == kAudioDevicePropertyNoiseReduction) {
+        if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        bool val = (*static_cast<const UInt32 *>(inData) != 0);
+        if (gNoiseReduction.exchange(val) != val) {
+            CFPreferencesSetAppValue(CFSTR("NoiseReductionEnabled"), val ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.labrouss.TGLDmic"));
+            CFPreferencesAppSynchronize(CFSTR("com.labrouss.TGLDmic"));
+            if (gHost) {
+                AudioObjectPropertyAddress changed[2] = {
+                    { kAudioDevicePropertyNoiseReduction, kAudioObjectPropertyScopeInput, kElementMain },
+                    { kAudioDevicePropertyNoiseReduction, kAudioObjectPropertyScopeGlobal, kElementMain }
+                };
+                gHost->PropertiesChanged(gHost, kObjectID_Device, 2, changed);
+            }
+        }
+        return kAudioHardwareNoError;
+    }
     return kAudioHardwareUnsupportedOperationError;
 }
 
@@ -704,12 +738,30 @@ static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDev
             }
             CFRelease(pref);
         }
+        gDspEnabled = true;
+        CFPropertyListRef rawPref = CFPreferencesCopyAppValue(CFSTR("RawMode"), CFSTR("com.labrouss.TGLDmic"));
+        if (rawPref) {
+            if (CFGetTypeID(rawPref) == CFBooleanGetTypeID())
+                gDspEnabled = !CFBooleanGetValue((CFBooleanRef)rawPref);
+            CFRelease(rawPref);
+        }
+        CFPropertyListRef nrPref = CFPreferencesCopyAppValue(CFSTR("NoiseReductionEnabled"), CFSTR("com.labrouss.TGLDmic"));
+        if (nrPref) {
+            if (CFGetTypeID(nrPref) == CFBooleanGetTypeID())
+                gNoiseReduction.store(CFBooleanGetValue((CFBooleanRef)nrPref));
+            else if (CFGetTypeID(nrPref) == CFNumberGetTypeID()) {
+                int v = 1;
+                if (CFNumberGetValue((CFNumberRef)nrPref, kCFNumberIntType, &v)) gNoiseReduction.store(v != 0);
+            }
+            CFRelease(nrPref);
+        }
+        gVoiceDsp.reset();
         if (!openKernel()) r = kAudioHardwareNotRunningError;
         else {
             kern_return_t kr = IOConnectCallScalarMethod(gConn, kTGLDmicMethodStart, nullptr, 0, nullptr, nullptr);
             if (kr != KERN_SUCCESS) { LOG("TGLDmic: kernel start failed 0x%x", kr); r = kAudioHardwareNotRunningError; }
             else {
-                gLastHost = 0; gGeneration = 0;
+                gLastHost = 0; gGeneration = 0; fitReset();
                 if (!updatePosition()) {
                     IOConnectCallScalarMethod(gConn, kTGLDmicMethodStop, nullptr, 0, nullptr, nullptr);
                     LOG("TGLDmic: no DMA position"); r = kAudioHardwareNotRunningError;
@@ -730,6 +782,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDevi
     if (gIORunning > 0 && --gIORunning == 0 && gConn != IO_OBJECT_NULL) {
         IOConnectCallScalarMethod(gConn, kTGLDmicMethodStop, nullptr, 0, nullptr, nullptr);
         closeKernel();
+        gLastHost = 0; gGeneration = 0; fitReset();
         uint64_t drops = gDropCount.exchange(0);
         LOG("TGLDmic: IO stopped (drops=%llu)", drops);
     }
@@ -793,9 +846,10 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID
         return kAudioHardwareNoError;
     }
     const Float32 g = gGain.load();
+    const bool nr = gNoiseReduction.load();
     for (UInt32 i = 0; i < frames; i++) {
         const int32_t *f = ring + ((t + i) % gRingFrames) * gSourceChannels;
-        EnhancedAudio::stereo(f, gSourceChannels, gChannelMode, g, out + 2 * i);
+        gVoiceDsp.process(f, gSourceChannels, gChannelMode, g, gDspEnabled, nr, out + 2 * i);
     }
     pthread_mutex_unlock(&gStateMutex);
     return kAudioHardwareNoError;

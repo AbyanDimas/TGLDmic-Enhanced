@@ -582,8 +582,13 @@ bool TGLDmic::stopAcerService() {
     streaming=false;
     if (!captureOwned) return !captureQuarantined;
     const uint32_t idx=capInIndex, sd=sdOffset(idx);
+    // If HDA controller already powered down / entered CRST=0 (e.g. S0ix/sleep), hardware reset
+    // halted DMA. Retain buffers in RAM and reset state cleanly so wake recovers without reboot.
     if (!memoryDecoded() || !inD0() || !(r32(HDA::GCTL)&1) || r32(sd)==UINT32_MAX) {
-        captureQuarantined=true; capFail("HDA unavailable; DMA retained",idx); return false;
+        LOG("acer: HDA already down during stop (D0=%d mem=%d); retaining buffers for wake recovery",
+            inD0(), memoryDecoded());
+        captureOwned=setupDone=triggered=false;
+        return true;
     }
     if (triggered && dspAlive()) replay(AcerDmic::stop,1,"acer-service-stop");
     if (!streamStopReset(sd)) {
@@ -608,17 +613,21 @@ void TGLDmic::finishAcerService() {
     if (captureQuarantined || loaderQuarantined) return;
     if (!stopAcerService()) return;
     if (adlDspOwned) {
-        if (!memoryDecoded() || !inD0() || !dspAlive()) {
-            captureQuarantined=true; capFail("DSP ownership lost; reboot required",0); return;
+        if (!memoryDecoded() || !inD0() || !(r32(HDA::GCTL)&1)) {
+            LOG("acer: DSP already down on power loss; skipping corePowerDown for clean wake");
+            adlDspOwned=false; keepRunning=false; bootState=0; gatingOff=false; releasePower();
+            return;
         }
-        corePowerDown();
-        if (!pollDsp(DSP::ADSPCS,1u<<24,0,50000)) {
-            captureQuarantined=true; capFail("DSP power down failed",0); return;
+        if (dspAlive()) {
+            corePowerDown();
+            if (!pollDsp(DSP::ADSPCS,1u<<24,0,50000)) {
+                captureQuarantined=true; capFail("DSP power down failed",0); return;
+            }
         }
         gating(true);
         adlDspOwned=false;
     }
-    if (ringBuf.virt) { bzero(ringBuf.virt,ringBuf.size); ringBuf.sync(); }
+    if (ringBuf.virt && memoryDecoded() && inD0()) { bzero(ringBuf.virt,ringBuf.size); ringBuf.sync(); }
     keepRunning=false; bootState=0; releasePower();
 }
 
