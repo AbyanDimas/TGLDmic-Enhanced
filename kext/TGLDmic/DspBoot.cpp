@@ -293,6 +293,18 @@ bool TGLDmic::bootDsp() {
     LOG("boot: ADSPCS 0x%08x PPCTL 0x%08x before boot", adspcs, r32(ppOffset + HDA::PP_PPCTL));
     if (adspcs == 0xFFFFFFFF) { fail("ADSPCS unreadable", adspcs); return false; }
     if (adl && (adspcs & (CPA(0xF) | SPA(0xF)))) { fail("DSP already owned or powered", adspcs); return false; }
+    uint32_t heciId = 0;
+    bool hasHeci = checkHeciPresent(&heciId);
+    if (adl && !hasHeci) {
+        recordCsmeFailure("missing-pci", true);
+        snprintf(bootResult, sizeof(bootResult), "FAIL CSME missing (HECI 00:16.0 absent; full shutdown required)");
+        LOG("boot: %s - skipping DSP power-up", bootResult);
+        bootState = 2;
+        return false;
+    }
+    if (adl && heciId != Enhanced::kHeciAdlPciId) {
+        LOG("boot: WARNING unexpected HECI 00:16.0 PCI ID 0x%08x (expected 0x%08x)", heciId, Enhanced::kHeciAdlPciId);
+    }
     if (adspcs & CPA(CORE0)) { LOG("boot: core0 already powered - resetting first"); corePowerDown(); }
 
     // Select firmware according to detected platform family or user boot-arg override
@@ -393,7 +405,28 @@ bool TGLDmic::bootDsp() {
         if (!coreRun()) break;
         if (!pollDsp(DSP::HIPCIDA, DSP::IPC_DONE, DSP::IPC_DONE, 500000, &v)) { fail("ROM IPC ack (HIPCIDA)", v); break; }
         dw32(DSP::HIPCIDA, d32(DSP::HIPCIDA) | DSP::IPC_DONE);               // W1C
-        if (!pollDsp(DSP::ROM_STATUS, FSR_MASK, FSR_INIT_DONE, 300000, &v)) { fail("ROM init done", v); break; }
+        if (!pollDsp(DSP::ROM_STATUS, FSR_MASK, FSR_INIT_DONE, 300000, &v)) {
+            uint32_t romErr = d32(DSP::ROM_STATUS + 4);
+            lastRomStatus = v;
+            lastRomError = romErr;
+            uint32_t heciNowId = 0;
+            bool hasHeciNow = checkHeciPresent(&heciNowId);
+            const char *stateName = Enhanced::romStateName(v);
+            const char *waitName = Enhanced::romWaitName(v);
+            LOG("boot: ROM init timeout FSR 0x%08x (mod %u wait %u[%s] state 0x%x[%s]%s) ROM_ERROR %u (0x%08x) HECI=%s",
+                v, (v >> 28) & 7u, (v >> 24) & 0xFu, waitName, v & FSR_MASK, stateName,
+                (v & 0x80000000u) ? " HALTED" : "", romErr, romErr, hasHeciNow ? "present" : "missing");
+            if (Enhanced::isCsmeRomWait(v) || !hasHeciNow) {
+                recordCsmeFailure(hasHeciNow ? "rom-wait-cse-reset" : "missing-pci", !hasHeciNow);
+                snprintf(bootResult, sizeof(bootResult), "FAIL ROM init done (0x%08x: %s, HECI %s)",
+                         v, stateName, hasHeciNow ? "present" : "missing");
+                LOG("boot: %s", bootResult);
+                bootState = 2;
+            } else {
+                fail("ROM init done", v);
+            }
+            break;
+        }
         LOG("boot: ROM init done, FSR 0x%08x", v);
         // hda_cl_copy_fw: run the stream, wait for FW_ENTERED, stop
         uint32_t sd = sdOffset(idx), dpib = VS_DPIB_BASE + VS_DPIB_STRIDE * idx;
@@ -423,10 +456,13 @@ bool TGLDmic::bootDsp() {
         uint32_t lpib = r32(sd + HDA::SD_LPIB), dp = r32(dpib), ctl = r32(sd);
         w32(sd, r32(sd) & ~(HDA::SD_CTL_RUN | SD_CTL_INT_MASK));
         if (!entered) {
+            uint32_t romErr = d32(DSP::ROM_STATUS + 4);
+            lastRomStatus = v;
+            lastRomError = romErr;
             fail("FW_ENTERED", v);
             // ROM error code (HDA_DSP_SRAM_REG_ROM_ERROR): 40 CSE error, 41 CSE wrong response,
             // 42 IMR too small, 43 base FW not found, 44 CSE validation failed, 45 IPC fatal ...
-            LOG("boot: ROM error code %u (0x%08x)", d32(DSP::ROM_STATUS + 4), d32(DSP::ROM_STATUS + 4));
+            LOG("boot: ROM error code %u (0x%08x)", romErr, romErr);
             LOG("boot: SRAM 0x80000: %08x %08x %08x %08x %08x %08x %08x %08x",
                 d32(0x80000), d32(0x80004), d32(0x80008), d32(0x8000C), d32(0x80010), d32(0x80014), d32(0x80018), d32(0x8001C));
             LOG("boot: HIPCTDR 0x%08x HIPCTDD 0x%08x HIPCIDR 0x%08x HIPCIDA 0x%08x ADSPCS 0x%08x",
@@ -469,6 +505,9 @@ bool TGLDmic::bootDsp() {
     // <4GB physical memory fragmentation after long uptime can never kill bootDsp().
     if (!keepRunning && !adlService) releaseLoaderBuffers();
     if (ok) {
+        clearCsmeFailure();
+        lastRomStatus = 0;
+        lastRomError = 0;
         snprintf(bootResult, sizeof(bootResult), "OK FW_READY");
         bootState = 1;
         LOG("boot: SUCCESS - SOF firmware running (FW_READY)");

@@ -2,6 +2,7 @@
 // of 4-channel 48 kHz S32_LE audio from the internal mic array into an OSData snapshot.
 // Host side mirrors Linux hda_dsp_stream_hw_params() + hda_dsp_pcm_trigger(); all polled.
 #include "TGLDmic.hpp"
+#include "TGLDmicShared.h"
 #include "Regs.hpp"
 #include "IpcReplay.hpp"
 #include "AcerDmicProfile.hpp"
@@ -220,6 +221,16 @@ IOReturn TGLDmic::gatedStart(OSObject *o, void *, void *, void *, void *) {
     if (!self->serviceMode || (self->platformFamily == kPlatformAlderLake && !self->adlService)) return kIOReturnUnsupported;
     if (self->adlService && (self->captureQuarantined || self->loaderQuarantined || !self->ready || self->samples < 15)) return kIOReturnNotReady;
     if (self->adlService && self->startCount) return kIOReturnExclusiveAccess;
+    const uint64_t tNow = self->nowMs();
+    if (!self->dspAlive(false) && Enhanced::shouldBackoffCsme(tNow, self->csmeRetryAfterMs)) {
+        if (tNow >= self->lastBackoffLogMs + 10000ULL) {
+            self->lastBackoffLogMs = tNow;
+            self->LOG("svc: start deferred - CSME backoff active (%s, %llu ms left)",
+                      self->csmeState, (unsigned long long)(self->csmeRetryAfterMs - tNow));
+        }
+        self->publish();
+        return kIOReturnNoDevice;
+    }
     if (self->startCount++ > 0 && self->streaming) return kIOReturnSuccess;
     // Hold power first: this wakes the HDA driver, which takes the controller out of reset.
     bool powered = self->holdPower();
@@ -337,7 +348,12 @@ IOMemoryDescriptor *TGLDmic::ringMemory() {
 }
 
 uint32_t TGLDmic::stateBits() {
-    return (dspAlive() ? 1u : 0u) | (streaming ? 2u : 0u) | (serviceMode ? 4u : 0u);
+    return (dspAlive() ? kTGLDmicStateDspUp : 0u) |
+           (streaming ? kTGLDmicStateStreaming : 0u) |
+           (serviceMode ? kTGLDmicStateService : 0u) |
+           (csmeMissing ? kTGLDmicStateCsmeMissing : 0u) |
+           ((captureQuarantined || loaderQuarantined) ? kTGLDmicStateQuarantined : 0u) |
+           (Enhanced::shouldBackoffCsme(nowMs(), csmeRetryAfterMs) ? kTGLDmicStateCsmeBackoff : 0u);
 }
 
 bool TGLDmic::captureTest() {
@@ -610,22 +626,32 @@ bool TGLDmic::stopAcerService() {
 }
 
 void TGLDmic::finishAcerService() {
-    if (captureQuarantined || loaderQuarantined) return;
-    if (!stopAcerService()) return;
+    if (captureQuarantined || loaderQuarantined) {
+        releasePower();
+        return;
+    }
+    if (!stopAcerService()) {
+        if (captureQuarantined) releasePower();
+        return;
+    }
     if (adlDspOwned) {
         if (!memoryDecoded() || !inD0() || !(r32(HDA::GCTL)&1)) {
-            LOG("acer: DSP already down on power loss; skipping corePowerDown for clean wake");
+            LOG("acer: DSP already down on power loss; restoring PCI config for clean wake");
+            restorePciAfterPowerOff();
             adlDspOwned=false; keepRunning=false; bootState=0; gatingOff=false; releasePower();
             return;
         }
         if (dspAlive()) {
             corePowerDown();
             if (!pollDsp(DSP::ADSPCS,1u<<24,0,50000)) {
-                captureQuarantined=true; capFail("DSP power down failed",0); return;
+                captureQuarantined=true; capFail("DSP power down failed",0); releasePower(); return;
             }
         }
+        setNoSnoop(false);
         gating(true);
         adlDspOwned=false;
+    } else {
+        restorePciAfterPowerOff();
     }
     if (ringBuf.virt && memoryDecoded() && inD0()) { bzero(ringBuf.virt,ringBuf.size); ringBuf.sync(); }
     keepRunning=false; bootState=0; releasePower();

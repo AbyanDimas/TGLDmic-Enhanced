@@ -43,5 +43,18 @@ int main() {
     assert(GetPropertyDataImpl(gDriverRef,kObjectID_Device,0,&nr,0,nullptr,sizeof(nrVal),&used,&nrVal)==0 && nrVal==1);
     nrVal=0;
     assert(SetPropertyData(gDriverRef,kObjectID_Device,0,&nr,0,nullptr,sizeof(nrVal),&nrVal)==0);
+
+    // Backend status reporting contract
+    assert(statusFromStateBits(kTGLDmicStateService) == kBackendOk);
+    assert(statusFromStateBits(kTGLDmicStateCsmeMissing | kTGLDmicStateCsmeBackoff) == kBackendCsmeMissing);
+    assert(statusFromStateBits(kTGLDmicStateQuarantined | kTGLDmicStateCsmeMissing) == kBackendQuarantined);
+    assert(statusFromStateBits(kTGLDmicStateCsmeBackoff) == kBackendBackoff);
+    gBackendStatus.store(kBackendCsmeMissing);
+    AudioObjectPropertyAddress nameAddr={kAudioObjectPropertyName,kAudioObjectPropertyScopeGlobal,0};
+    assert(GetPropertyDataImpl(gDriverRef,kObjectID_Device,0,&nameAddr,0,nullptr,sizeof(name),&used,&name)==0);
+    assert(CFEqual(name,CFSTR("Internal Microphone (Unavailable - Shut Down)")));
+    gBackendStatus.store(kBackendOk);
+    assert(GetPropertyDataImpl(gDriverRef,kObjectID_Device,0,&nameAddr,0,nullptr,sizeof(name),&used,&name)==0);
+    assert(CFEqual(name,CFSTR("Internal Microphone")));
     return 0;
 }

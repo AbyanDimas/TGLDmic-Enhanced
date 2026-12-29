@@ -63,9 +63,37 @@ static std::atomic<Float32> gVolumeDB { kVolumeDefaultDB };
 static std::atomic<Float32> gGain { 3.9810717f };    // 10^(12/20) matches kVolumeDefaultDB
 static std::atomic<bool> gMuted { false };
 static std::atomic<bool> gNoiseReduction { false };    // Natural crystal-clear by default; opt-in via NoiseReductionEnabled
+enum BackendStatus : int { kBackendOk = 0, kBackendCsmeMissing = 1, kBackendQuarantined = 2, kBackendBackoff = 3 };
+static std::atomic<int> gBackendStatus { kBackendOk };
+static uint64_t gLastErrLogTicks = 0;
 static int gChannelMode = 0;                             // 0: ch0/1, 1: ch2/3, 2: 4ch blend
 static bool gDspEnabled = true;                          // HPF + clarity + soft limiter
 static EnhancedAudio::VoiceProcessor gVoiceDsp;
+
+static CFStringRef deviceDisplayName() {
+    switch (gBackendStatus.load()) {
+        case kBackendCsmeMissing: return CFSTR("Internal Microphone (Unavailable - Shut Down)");
+        case kBackendQuarantined: return CFSTR("Internal Microphone (Reboot Required)");
+        case kBackendBackoff:     return CFSTR("Internal Microphone (Retrying)");
+        default:                  return CFSTR(kDevice_Name);
+    }
+}
+
+static int statusFromStateBits(uint64_t state) {
+    if (state & kTGLDmicStateQuarantined) return kBackendQuarantined;
+    if (state & kTGLDmicStateCsmeMissing) return kBackendCsmeMissing;
+    if (state & kTGLDmicStateCsmeBackoff) return kBackendBackoff;
+    return kBackendOk;
+}
+
+static const char *statusText(int status) {
+    switch (status) {
+        case kBackendCsmeMissing: return "CSME/HECI 00:16.0 unavailable (full S5 shutdown required)";
+        case kBackendQuarantined: return "DMA quarantined (reboot required)";
+        case kBackendBackoff:     return "CSME retry backoff active";
+        default:                  return "ok";
+    }
+}
 
 // kernel connection
 static io_connect_t gConn = IO_OBJECT_NULL;
@@ -74,6 +102,17 @@ static mach_vm_size_t gRingSize = 0;
 
 // time base (IO thread only)
 static Float64 gTicksPerFrame = 0;
+
+static bool shouldLogErrorNow(bool changed) {
+    uint64_t now = mach_absolute_time();
+    Float64 ticksPerSec = gTicksPerFrame * kSampleRate;
+    if (changed || ticksPerSec <= 0 || gLastErrLogTicks == 0 ||
+        (Float64)(now - gLastErrLogTicks) >= ticksPerSec * 15.0) {
+        gLastErrLogTicks = now;
+        return true;
+    }
+    return false;
+}
 static UInt64 gTotalFrames = 0, gLastHost = 0, gGeneration = 0;
 static UInt32 gLastPosFrames = 0;
 static UInt64 gTimeStampSeed = 1;
@@ -486,7 +525,7 @@ static OSStatus GetPropertyDataImpl(AudioServerPlugInDriverRef inDriver, AudioOb
         case kAudioObjectPropertyBaseClass: NEED(sizeof(AudioClassID)); *u32 = kAudioObjectClassID; return 0;
         case kAudioObjectPropertyClass: NEED(sizeof(AudioClassID)); *u32 = kAudioDeviceClassID; return 0;
         case kAudioObjectPropertyOwner: NEED(sizeof(AudioObjectID)); *ids = kObjectID_PlugIn; return 0;
-        case kAudioObjectPropertyName: NEED(sizeof(CFStringRef)); *str = CFSTR(kDevice_Name); return 0;
+        case kAudioObjectPropertyName: NEED(sizeof(CFStringRef)); *str = deviceDisplayName(); return 0;
         case kAudioObjectPropertyModelName: NEED(sizeof(CFStringRef)); *str = CFSTR("Intel SST Digital Microphone Array"); return 0;
         case kAudioObjectPropertyManufacturer: NEED(sizeof(CFStringRef)); *str = CFSTR(kDevice_Manufacturer); return 0;
         case kAudioDevicePropertyDeviceUID: NEED(sizeof(CFStringRef)); *str = CFSTR(kDevice_UID); return 0;
@@ -728,6 +767,9 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObject
 static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDevice, UInt32) {
     if (inDriver != gDriverRef || inDevice != kObjectID_Device) return kAudioHardwareBadObjectError;
     OSStatus r = kAudioHardwareNoError;
+    bool statusChanged = false;
+    int prevStatus = gBackendStatus.load();
+    int newStatus = prevStatus;
     pthread_mutex_lock(&gStateMutex);
     if (gIORunning == 0) {
         CFPropertyListRef pref = CFPreferencesCopyAppValue(CFSTR("ChannelMode"), CFSTR("com.labrouss.TGLDmic"));
@@ -759,12 +801,28 @@ static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDev
         if (!openKernel()) r = kAudioHardwareNotRunningError;
         else {
             kern_return_t kr = IOConnectCallScalarMethod(gConn, kTGLDmicMethodStart, nullptr, 0, nullptr, nullptr);
-            if (kr != KERN_SUCCESS) { LOG("TGLDmic: kernel start failed 0x%x", kr); r = kAudioHardwareNotRunningError; }
+            if (kr != KERN_SUCCESS) {
+                uint64_t info[6] = {}; uint32_t n = 6;
+                if (IOConnectCallScalarMethod(gConn, kTGLDmicMethodGetInfo, nullptr, 0, info, &n) == KERN_SUCCESS && n == 6) {
+                    newStatus = statusFromStateBits(info[1]);
+                }
+                statusChanged = (gBackendStatus.exchange(newStatus) != newStatus);
+                if (shouldLogErrorNow(statusChanged)) {
+                    const char *detail = (kr == kIOReturnExclusiveAccess)
+                        ? "exclusive access (device already in use)"
+                        : statusText(newStatus);
+                    LOG("TGLDmic: kernel start failed 0x%x (%{public}s)", kr, detail);
+                }
+                r = kAudioHardwareNotRunningError;
+            }
             else {
                 gLastHost = 0; gGeneration = 0; fitReset();
                 if (!updatePosition()) {
                     IOConnectCallScalarMethod(gConn, kTGLDmicMethodStop, nullptr, 0, nullptr, nullptr);
                     LOG("TGLDmic: no DMA position"); r = kAudioHardwareNotRunningError;
+                } else {
+                    newStatus = kBackendOk;
+                    statusChanged = (gBackendStatus.exchange(newStatus) != newStatus);
                 }
             }
         }
@@ -772,6 +830,10 @@ static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDev
     if (r == kAudioHardwareNoError) gIORunning++;
     else if (!gIORunning) closeKernel();
     pthread_mutex_unlock(&gStateMutex);
+    if (statusChanged && gHost) {
+        AudioObjectPropertyAddress nameAddr = { kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kElementMain };
+        gHost->PropertiesChanged(gHost, kObjectID_Device, 1, &nameAddr);
+    }
     if (r == kAudioHardwareNoError) LOG("TGLDmic: IO started (%llu clients, channelMode %d)", gIORunning, gChannelMode);
     return r;
 }

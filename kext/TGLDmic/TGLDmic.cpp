@@ -3,6 +3,8 @@
 #include "EnhancedChecks.hpp"
 #include "TGLDmicShared.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
+#include <kern/clock.h>
 #include <libkern/version.h>
 
 extern "C" const unsigned int kSofAdlRiSize;
@@ -80,6 +82,87 @@ IOReturn TGLDmic::setPowerState(unsigned long state, IOService *) {
     pmState = state;
     if (state == 0 && old == 1 && gate && (streaming || setupDone)) gate->runAction(gatedPowerLost);
     return kIOPMAckImplied;
+}
+
+void TGLDmic::systemWillShutdown(IOOptionBits specifier) {
+    if ((specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) &&
+        !(platformFamily == kPlatformAlderLake && !adlBootOnly)) {
+        LOG("svc: systemWillShutdown (0x%x) - shutting down DSP and restoring PCI state", (unsigned)specifier);
+        if (gate) gate->runAction(gatedShutdown);
+        else gatedShutdown(this, nullptr, nullptr, nullptr, nullptr);
+    }
+    super::systemWillShutdown(specifier);
+}
+
+uint64_t TGLDmic::nowMs() const {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+bool TGLDmic::checkHeciPresent(uint32_t *outPciId) {
+    if (outPciId) *outPciId = 0;
+    if (!pci) return false;
+    bool found = false;
+    uint32_t foundId = 0;
+    if (IORegistryEntry *host = pci->getParentEntry(gIOServicePlane)) {
+        if (OSIterator *it = host->getChildIterator(gIOServicePlane)) {
+            while (OSObject *o = it->getNextObject()) {
+                auto dev = OSDynamicCast(IOPCIDevice, o);
+                if (!dev || dev->isInactive()) continue;
+                if (dev->getBusNumber() != 0 || dev->getDeviceNumber() != 0x16 || dev->getFunctionNumber() != 0) continue;
+                uint32_t id = dev->configRead32(kIOPCIConfigVendorID);
+                if (id != UINT32_MAX && (id & 0xFFFFu) == 0x8086u) {
+                    found = true;
+                    foundId = id;
+                }
+                break;
+            }
+            it->release();
+        }
+    }
+    heciChecked = true;
+    heciPresent = found;
+    heciPciId = foundId;
+    if (outPciId) *outPciId = foundId;
+    return found;
+}
+
+void TGLDmic::recordCsmeFailure(const char *reason, bool heciAbsent) {
+    csmeMissing = true;
+    csmeFailCount++;
+    uint32_t waitMs = Enhanced::csmeBackoffMs(csmeFailCount);
+    csmeRetryAfterMs = nowMs() + waitMs;
+    snprintf(csmeState, sizeof(csmeState), "%s", reason ? reason : "unavailable");
+    if (heciAbsent) heciPresent = false;
+    LOG("csme: %s (fail #%u, backoff %us)", csmeState, csmeFailCount, waitMs / 1000u);
+}
+
+void TGLDmic::clearCsmeFailure() {
+    csmeMissing = false;
+    csmeFailCount = 0;
+    csmeRetryAfterMs = 0;
+    lastBackoffLogMs = 0;
+    snprintf(csmeState, sizeof(csmeState), "ok");
+}
+
+void TGLDmic::restorePciAfterPowerOff() {
+    if (!pci || !inD0()) return;
+    if (pci->configRead32(kIOPCIConfigVendorID) == UINT32_MAX) return;
+    if (devcChanged) {
+        uint16_t cur = pci->configRead16(0x78);
+        pci->configWrite16(0x78, (uint16_t)((cur & ~(1u << 11)) | (savedDevc & (1u << 11))));
+        devcChanged = false;
+        LOG("boot: DEVC restored to 0x%04x (power-off)", pci->configRead16(0x78));
+    }
+    if (gatingOff) {
+        pci->configWrite32(0x44, savedPgctl);
+        if (hda && memoryDecoded() && (r32(HDA::GCTL) & 1u))
+            w32(0x1030, savedEm2);
+        pci->configWrite32(0x48, savedCgctl);
+        gatingOff = false;
+        LOG("boot: clock/power gating restored (power-off)");
+    }
 }
 
 const char *TGLDmic::platformName() const {
@@ -207,6 +290,14 @@ bool TGLDmic::tryInit() {
     capStreamTag = capInIndex + 1;
     LOG("cap: configured input stream %u, tag %u", capInIndex, capStreamTag);
     ready = true;
+    uint32_t heciId = 0;
+    if (checkHeciPresent(&heciId)) {
+        if (strcmp(csmeState, "unknown") == 0) snprintf(csmeState, sizeof(csmeState), "heci-present");
+        LOG("HECI 00:16.0 present (PCI %04x:%04x)", heciId & 0xFFFFu, (heciId >> 16) & 0xFFFFu);
+    } else {
+        snprintf(csmeState, sizeof(csmeState), "missing-pci");
+        LOG("WARNING: HECI 00:16.0 missing from PCI - CSME unavailable (full S5 shutdown required)");
+    }
     snapshot(true);
     return true;
 }
@@ -235,7 +326,7 @@ bool TGLDmic::start(IOService *provider) {
         setProperty("EnhancedObserverOnly", !adlBootOnly);
         setProperty("FirmwareBootAllowed", adlBootOnly);
         setProperty("ADLCaptureAllowed", adlCapture);
-        setProperty("ADLProfile", "Acer A515-57 / IPC3 / 2ch 48k");
+        setProperty("ADLProfile", "HP 14s / Acer A515-57 IPC3 / 2ch 48k");
         setProperty("CaptureChannels", 2ULL, 32);
         setProperty("CaptureFrameBytes", 8ULL, 32);
         setProperty("CaptureSampleRate", 48000ULL, 32);
@@ -382,6 +473,15 @@ void TGLDmic::publish() {
     setProperty("BadReads", badReads, 32);
     setProperty("BootState", bootState, 32);
     if (bootResult[0]) setProperty("BootResult", bootResult);
+    if (heciChecked) {
+        setProperty("HECIPresent", heciPresent);
+        if (heciPciId) setProperty("HECIVendorDeviceId", heciPciId, 32);
+    }
+    setProperty("CSMEState", csmeState);
+    if (lastRomStatus) setProperty("LastRomStatus", lastRomStatus, 32);
+    if (lastRomError) setProperty("LastRomError", lastRomError, 32);
+    setProperty("CsmeFailCount", csmeFailCount, 32);
+    setProperty("CsmeBackoffActive", Enhanced::shouldBackoffCsme(nowMs(), csmeRetryAfterMs));
     if (captureRequested) {
         setProperty("CaptureState", captureState, 32);
         if (captureResult[0]) setProperty("CaptureResult", captureResult);
@@ -445,10 +545,17 @@ void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
 IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
-    if (self->loaderQuarantined || self->captureQuarantined) return kIOReturnNotReady; // do not free/modify suspect DMA during teardown
+    if (self->loaderQuarantined || self->captureQuarantined) {
+        self->releasePower();
+        return kIOReturnNotReady; // do not free/modify suspect DMA during teardown
+    }
     if (self->adlService) {
         self->finishAcerService();
-        if (self->captureQuarantined) return kIOReturnNotReady;
+        if (self->captureQuarantined) {
+            self->releasePower();
+            return kIOReturnNotReady;
+        }
+        self->restorePciAfterPowerOff();
         self->startCount = 0;
         self->releaseCaptureBuffers();
         self->releaseLoaderBuffers();
@@ -457,7 +564,7 @@ IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
     if (self->streaming || self->setupDone) self->pipelineStop();
     self->startCount = 0;
     if (self->bootState == 1 && self->keepRunning) self->corePowerDown();
-    self->gating(true);
+    self->restorePciAfterPowerOff();
     self->releaseCaptureBuffers();
     return kIOReturnSuccess;
 }

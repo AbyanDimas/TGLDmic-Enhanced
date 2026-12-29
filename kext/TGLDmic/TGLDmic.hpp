@@ -33,6 +33,7 @@ public:
     uint32_t stateBits();                         // bit0 dsp up, bit1 streaming, bit2 service mode
     IOService *probe(IOService *provider, SInt32 *score) override;
     IOReturn setPowerState(unsigned long state, IOService *device) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
@@ -94,8 +95,23 @@ private:
     bool bootRequested {false};
     bool keepRunning {false};
     uint32_t bootState {0};           // 0 idle, 1 done ok, 2 failed
-    char bootResult[96] {};
+    char bootResult[128] {};
     uint32_t savedCgctl {0}, savedPgctl {0}, savedEm2 {0};
+    bool csmeMissing {false};
+    bool heciChecked {false};
+    bool heciPresent {false};
+    uint32_t heciPciId {0};
+    uint32_t lastRomStatus {0};
+    uint32_t lastRomError {0};
+    uint32_t csmeFailCount {0};
+    uint64_t csmeRetryAfterMs {0};
+    uint64_t lastBackoffLogMs {0};
+    char csmeState[32] {"unknown"};
+    uint64_t nowMs() const;
+    bool checkHeciPresent(uint32_t *outPciId = nullptr);
+    void recordCsmeFailure(const char *reason, bool heciAbsent);
+    void clearCsmeFailure();
+    void restorePciAfterPowerOff();
     DmaBuffer clBuf, bdlBuf;
 
     void w32(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(hda + off) = v; }

@@ -33,8 +33,15 @@ int main(int argc, char **argv) {
 
     uint64_t info[6] = {0}; uint32_t n = 6;
     kr = IOConnectCallScalarMethod(c, kTGLDmicMethodGetInfo, NULL, 0, info, &n);
-    printf("info: kr=0x%x version %llu state 0x%llx rate %llu ch %llu ring %llu frame %llu\n",
-           kr, info[0], info[1], info[2], info[3], info[4], info[5]);
+    printf("info: kr=0x%x version %llu state 0x%llx [%s%s%s%s%s%s] rate %llu ch %llu ring %llu frame %llu\n",
+           kr, info[0], info[1],
+           (info[1] & kTGLDmicStateDspUp) ? "dsp " : "",
+           (info[1] & kTGLDmicStateStreaming) ? "stream " : "",
+           (info[1] & kTGLDmicStateService) ? "svc " : "",
+           (info[1] & kTGLDmicStateCsmeMissing) ? "csme-missing " : "",
+           (info[1] & kTGLDmicStateQuarantined) ? "quarantined " : "",
+           (info[1] & kTGLDmicStateCsmeBackoff) ? "backoff" : "",
+           info[2], info[3], info[4], info[5]);
 
     mach_vm_address_t addr = 0; mach_vm_size_t size = 0;
     kr = IOConnectMapMemory64(c, kTGLDmicRingMemoryType, mach_task_self(), &addr, &size, kIOMapAnywhere);

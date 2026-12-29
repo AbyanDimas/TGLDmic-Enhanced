@@ -1,5 +1,8 @@
 // Acer A515-57: Linux SOF 2.2 IPC3, PCM6, 48 kHz. Three identical normalized cycles.
 // Captured on hardware; DMA address zeroed, patched at runtime. No firmware or raw logs.
+// HP 14s-dq5xxx (103c:8a1f) cross-check: sof-ipc3-trace.txt matches all 31/31 PCM opcodes,
+// widget IDs, routes, ABI 3:22:1 (0x03016001), bufsize 0x10000, period 0x4000, periods 4
+// (raw payload words are not printed by Linux dmesg trace, so Acer payloads are retained).
 // Normalized LE words SHA256: 50ea7e22e2033c6ddf25bc561972e2497854476281c6b9af63599cf013355527
 #pragma once
 #include "IpcReplay.hpp"

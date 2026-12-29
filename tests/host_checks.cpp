@@ -51,4 +51,16 @@ int main() {
     for (auto &m : kIpc_start) check(m);
     for (auto &m : kIpc_stop) check(m);
     for (auto &m : kIpc_teardown) check(m);
+    assert(adlBootCandidate(0x51c88086, 0x8a1f103c, 525056, true));
+    assert(isCsmeRomWait(kCseIpcResetPhase1));
+    assert(isCsmeRomWait(0x00000021u));
+    assert(!isCsmeRomWait(0x05000001u));
+    assert(!isCsmeRomWait(0x10000021u));
+    assert(csmeBackoffMs(1) == 10000u);
+    assert(csmeBackoffMs(2) == 30000u);
+    assert(csmeBackoffMs(3) == 60000u);
+    assert(csmeBackoffMs(9) == 60000u);
+    assert(!shouldBackoffCsme(100, 0));
+    assert(shouldBackoffCsme(100, 101));
+    assert(!shouldBackoffCsme(101, 101));
 }
